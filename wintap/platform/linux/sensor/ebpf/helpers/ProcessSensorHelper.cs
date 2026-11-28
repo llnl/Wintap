@@ -111,7 +111,8 @@ namespace gov.llnl.wintap.platform.linux.collect
             return processObj;
         }
 
-        public static void EnrichParentProcess(WintapMessage message, ProcessHash pidHashGenerator)
+        public static void EnrichParentProcess(WintapMessage message, ProcessHash pidHashGenerator,
+            Func<uint, ProcReader.ProcessInfo> readParent = null)
         {
             if (message?.Process == null || message.Process.ParentPID <= 0 || pidHashGenerator == null)
             {
@@ -124,18 +125,20 @@ namespace gov.llnl.wintap.platform.linux.collect
                 return;
             }
 
-            ProcReader.ProcessInfo parentInfo = ProcReader.ReadProcessInfo((uint)message.Process.ParentPID);
-            if (!parentInfo.Exists)
+            ProcReader.ProcessInfo parentInfo = readParent != null
+                ? readParent((uint)message.Process.ParentPID)
+                : ProcReader.ReadProcessInfo((uint)message.Process.ParentPID);
+            if (!parentInfo.Exists || parentInfo.StartTimeUtc == default)
             {
-                // Leave ParentPidHash unset so EventChannel can still attempt resolver-based parent resolution.
+                // A status read can succeed while stat disappears during exit.
+                // Child event time is not evidence of the parent's birth identity.
+                // Leave unresolved for EventChannel's resolver/bounded retry path.
                 message.Process.ParentPidHash = "";
                 message.Process.ParentProcessName = "Unknown";
                 return;
             }
 
-            DateTime parentStartUtc = parentInfo.StartTimeUtc == default
-                ? DateTime.FromFileTimeUtc(message.EventTime)
-                : parentInfo.StartTimeUtc.ToUniversalTime();
+            DateTime parentStartUtc = parentInfo.StartTimeUtc.ToUniversalTime();
 
             message.Process.ParentPidHash = pidHashGenerator.GenPidHash(message.Process.ParentPID, parentStartUtc.ToFileTimeUtc());
             message.Process.ParentProcessName = ExtractProcessName(parentInfo.ExecutablePath, parentInfo.Name);

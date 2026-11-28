@@ -71,9 +71,13 @@ namespace gov.llnl.wintap.core.infrastructure
         internal AttributionRetryQueue(Action<WintapMessage, int> retry,
             int capacity = DefaultCapacity, Func<long> clock = null, bool startTimer = true,
             Action<Exception> onError = null, string enabledStreams = null,
-            Action<WintapMessage, string, int, int> observer = null)
+            Action<WintapMessage, string, int, int> observer = null, bool processParentsOnly = false)
         {
-            streams = ParseStreams(enabledStreams);
+            // Parent retries use a separate bounded queue; Process remains invalid
+            // in the configurable owner-retry stream list.
+            streams = processParentsOnly
+                ? new HashSet<WintapMessage.MessageTypeEnum> { WintapMessage.MessageTypeEnum.Process }
+                : ParseStreams(enabledStreams);
             foreach (var stream in streams) counts.Add(stream, new Counts());
             this.retry = retry ?? throw new ArgumentNullException(nameof(retry));
             this.capacity = Math.Max(0, capacity);

@@ -660,8 +660,8 @@ namespace gov.llnl.wintap.core.infrastructure
                         UPDATE process
                         SET exit_time = $exit_time,
                             exit_code = {exitCode},
-                            parent_pid_hash = {(string.IsNullOrEmpty(proc.ParentPidHash) ? "parent_pid_hash" : $"'{EscapeSql(proc.ParentPidHash)}'")},
-                            parent_process_id = {proc.ParentPID}
+                             parent_pid_hash = {ParentHashUpdate(proc.ParentPidHash)},
+                             parent_process_id = CASE WHEN {proc.ParentPID} > 0 THEN {proc.ParentPID} ELSE parent_process_id END
                         WHERE pid_hash = '{pidHash}'";
 
                     using var updateCmd = connection.CreateCommand();
@@ -764,8 +764,11 @@ namespace gov.llnl.wintap.core.infrastructure
                             $sha2_hash
                         )
                     ON CONFLICT(pid_hash) DO UPDATE SET
-                        parent_pid_hash = excluded.parent_pid_hash,
-                        parent_process_id = excluded.parent_process_id,
+                         parent_pid_hash = CASE WHEN excluded.parent_pid_hash IS NULL
+                             OR excluded.parent_pid_hash = '' OR excluded.parent_pid_hash = $unknown_parent_hash
+                             THEN process.parent_pid_hash ELSE excluded.parent_pid_hash END,
+                         parent_process_id = CASE WHEN excluded.parent_process_id > 0
+                             THEN excluded.parent_process_id ELSE process.parent_process_id END,
                         process_id = excluded.process_id,
                         process_name = excluded.process_name,
                         image_path = excluded.image_path,
@@ -780,6 +783,7 @@ namespace gov.llnl.wintap.core.infrastructure
 
             command.Parameters.Add(new DuckDBParameter("pid_hash", message.PidHash ?? string.Empty));
             command.Parameters.Add(new DuckDBParameter("parent_pid_hash", string.IsNullOrEmpty(proc.ParentPidHash) ? DBNull.Value : proc.ParentPidHash));
+            command.Parameters.Add(new DuckDBParameter("unknown_parent_hash", new ProcessHash().GenPidHash(-1, 0)));
             command.Parameters.Add(new DuckDBParameter("process_id", message.PID));
             command.Parameters.Add(new DuckDBParameter("parent_process_id", proc.ParentPID));
             command.Parameters.Add(new DuckDBParameter("process_name", proc.Name ?? string.Empty));
@@ -1075,7 +1079,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 UPDATE process
                 SET exit_time = COALESCE(exit_time, $exit_time),
                     exit_code = COALESCE(exit_code, {pending.ExitCode}),
-                    parent_pid_hash = {(string.IsNullOrEmpty(pending.ParentPidHash) ? "parent_pid_hash" : $"'{EscapeSql(pending.ParentPidHash)}'")},
+                     parent_pid_hash = {ParentHashUpdate(pending.ParentPidHash)},
                     parent_process_id = CASE WHEN {pending.ParentPid} > 0 THEN {pending.ParentPid} ELSE parent_process_id END
                 WHERE pid_hash = '{escapedPidHash}'";
 
@@ -1095,6 +1099,10 @@ namespace gov.llnl.wintap.core.infrastructure
                 $"Applied pending Stop for PID {pid} to PidHash {escapedPidHash}",
                 LogLevel.Debug);
         }
+
+        private string ParentHashUpdate(string incoming)
+            => ProcessParentAttribution.IsKnown(incoming, processHash.GenPidHash(-1, 0))
+                ? $"'{EscapeSql(incoming)}'" : "parent_pid_hash";
 
         private void PrunePendingExits(DateTime olderThan)
         {
