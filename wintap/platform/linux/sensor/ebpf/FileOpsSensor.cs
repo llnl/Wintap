@@ -313,7 +313,7 @@ namespace gov.llnl.wintap.platform.linux.collect
             }
         }
 
-        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => HandleEvent;
+        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => InstrumentCallback(HandleEvent);
 
         private int HandleEvent(IntPtr ctx, IntPtr data, UIntPtr size)
         {
@@ -336,6 +336,7 @@ namespace gov.llnl.wintap.platform.linux.collect
                 uint bytes = ReadUInt32(data, isPathRecord ? PathRecordBytesOffset : FdRecordBytesOffset);
                 int dirfd = isPathRecord ? ReadInt32(data, PathRecordDirFdOffset) : 0;
                 ulong timestampNs = ReadUInt64(data, isPathRecord ? PathRecordTimestampOffset : FdRecordTimestampOffset);
+                LinuxSensorDiagnostics.KernelEventReachedCallback(SensorName, timestampNs, _monotonicToRealtimeOffsetNs);
                 RecordDeliveryLatency(timestampNs);
                 uint fileDev = ReadUInt32(data, isPathRecord ? PathRecordFileDevOffset : FdRecordFileDevOffset);
                 ulong fileIno = ReadUInt64(data, isPathRecord ? PathRecordFileInoOffset : FdRecordFileInoOffset);

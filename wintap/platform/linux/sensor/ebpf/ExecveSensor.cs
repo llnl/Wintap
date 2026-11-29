@@ -31,7 +31,7 @@ namespace gov.llnl.wintap.platform.linux.collect
             _pidHashGenerator = new ProcessHash();
         }
 
-        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => HandleEvent;
+        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => InstrumentCallback(HandleEvent);
 
         protected override bool OnStarting()
         {
@@ -180,6 +180,7 @@ namespace gov.llnl.wintap.platform.linux.collect
             try
             {
                 var evt = Marshal.PtrToStructure<ExecveEvent>(data);
+                LinuxSensorDiagnostics.KernelEventReachedCallback(SensorName, evt.TimestampNs, monotonicOffset);
                 if (evt.Comm == null || evt.Filename == null) return 0;
 
                 // Enrich with /proc data

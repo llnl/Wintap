@@ -9,6 +9,38 @@ namespace Wintap.Tests
 {
     public class ProcessResolverTests
     {
+        [Fact, Trait("Category", "lmb-01")]
+        public void SnapshotTruncationFallsBackForOlderBirthAndNewestOverlapWins()
+        {
+            using var connection = CreateEventStore();
+            for (int i = 0; i < 18; i++)
+                InsertProcess(connection, "birth-" + i, 42, "name-" + i,
+                    BaseTime.AddSeconds(i * 2), BaseTime.AddSeconds(i * 2 + 1));
+            var resolver = new ProcessResolver(connection, 32, registrationLogSink: (_, _) => { });
+            Assert.Equal("birth-0", resolver.ResolveProcessIdentityAtTime(42, BaseTime).PidHash);
+            Assert.Equal("birth-17", resolver.ResolveProcessIdentityAtTime(42, BaseTime.AddSeconds(34)).PidHash);
+            Assert.Null(resolver.ResolveProcessIdentityAtTime(42, BaseTime.AddSeconds(33.5)));
+            Assert.Equal("birth-1", resolver.GetPidHash(42, BaseTime.AddSeconds(2)));
+        }
+
+        [Fact, Trait("Category", "lmb-01")]
+        public void LookupSnapshotMissIsInvalidatedByBirthAndStopWithoutStaleOpenIdentity()
+        {
+            using var connection = CreateEventStore();
+            var resolver = new ProcessResolver(connection, 16, registrationLogSink: (_, _) => { });
+            Assert.Null(resolver.ResolveProcessIdentityAtTime(42, BaseTime));
+            var birth = ExitEvidence(42, BaseTime, BaseTime.AddSeconds(1));
+            birth.ActivityType = WintapMessage.ActivityTypeEnum.Start;
+            birth.EventTime = BaseTime.ToFileTimeUtc();
+            resolver.RegisterProcess(birth);
+            Assert.Equal(birth.PidHash, resolver.ResolveProcessIdentityAtTime(42, BaseTime).PidHash);
+            resolver.RegisterProcess(ExitEvidence(42, BaseTime, BaseTime.AddSeconds(1)));
+            Assert.Null(resolver.ResolveProcessIdentityAtTime(42, BaseTime.AddSeconds(2)));
+            Assert.Equal(birth.PidHash, resolver.GetPidHash(42, BaseTime.AddMilliseconds(10)));
+            resolver.ClearDB();
+            Assert.Null(resolver.ResolveProcessIdentityAtTime(42, BaseTime));
+        }
+
         private static WintapMessage ExitEvidence(int pid, DateTime start, DateTime end)
             => new WintapMessage(end, pid, WintapMessage.MessageTypeEnum.Process)
             {

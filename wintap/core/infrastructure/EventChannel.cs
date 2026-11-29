@@ -129,9 +129,10 @@ namespace gov.llnl.wintap.core.infrastructure
             attributionRetries.Value.Shutdown();
             parentAttributionRetries.Value.Shutdown();
             foreach (var d in parentAttributionRetries.Value.SnapshotDiagnostics())
-                WintapLogger.Log.Append($"Parent attribution retry cumulative: scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater}", LogLevel.Info);
+                WintapLogger.Log.Append($"Parent attribution retry cumulative: scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater},residence_n={d.ResidenceSamples},residence_mean_ms={d.ResidenceMeanMs:F1},residence_p50_ms={d.ResidenceP50Ms},residence_p95_ms={d.ResidenceP95Ms},residence_p99_ms={d.ResidenceP99Ms},residence_max_ms={d.ResidenceMaxMs:F1}", LogLevel.Info);
             foreach (var d in attributionRetries.Value.SnapshotDiagnostics())
-                WintapLogger.Log.Append($"Attribution retry cumulative: stream={d.Stream},scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},stopped_refused={d.StoppedRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater}", LogLevel.Info);
+                WintapLogger.Log.Append($"Attribution retry cumulative: stream={d.Stream},scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},stopped_refused={d.StoppedRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater},residence_n={d.ResidenceSamples},residence_mean_ms={d.ResidenceMeanMs:F1},residence_p50_ms={d.ResidenceP50Ms},residence_p95_ms={d.ResidenceP95Ms},residence_p99_ms={d.ResidenceP99Ms},residence_max_ms={d.ResidenceMaxMs:F1}", LogLevel.Info);
+            LinuxSensorDiagnostics.ReportFinal();
         }
 
         private static readonly object compileDeployLock = new object();
@@ -518,6 +519,15 @@ namespace gov.llnl.wintap.core.infrastructure
         {
             hits = Interlocked.Exchange(ref _fileProcessCacheHits, 0);
             misses = Interlocked.Exchange(ref _fileProcessCacheMisses, 0);
+        }
+
+        internal static void ReportLookupSnapshotCounters()
+        {
+            if (_processResolver is ProcessResolver resolver)
+            {
+                resolver.TakeLookupSnapshotCounters(out var hits, out var misses, out var evictions, out var entries);
+                WintapLogger.Log.Append($"Process identity snapshots: hits={hits},misses={misses},evictions={evictions},entries={entries},capacity=2048,lifetimes_per_pid=16,ttl_ms=100", LogLevel.Info);
+            }
         }
 
         internal static void TakeHistoricalProcessCacheCounters(out long hits, out long misses, out long evictions, out int entries)

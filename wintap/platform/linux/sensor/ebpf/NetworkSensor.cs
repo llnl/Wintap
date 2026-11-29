@@ -236,13 +236,14 @@ namespace gov.llnl.wintap.platform.linux.collect
             }
         }
 
-        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => HandleEvent;
+        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => InstrumentCallback(HandleEvent);
 
         private int HandleEvent(IntPtr ctx, IntPtr data, UIntPtr size)
         {
             try
             {
                 var evt = Marshal.PtrToStructure<NetworkEvent>(data);
+                LinuxSensorDiagnostics.KernelEventReachedCallback(SensorName, evt.TimestampNs, _monotonicToRealtimeOffsetNs);
                 
                 if (evt.Comm == null)
                     return 0;
