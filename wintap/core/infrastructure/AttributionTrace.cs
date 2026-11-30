@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using System.Net.Sockets;
 using gov.llnl.wintap.collect.models;
 using com.espertech.esper.common.client;
 
@@ -28,7 +29,9 @@ namespace gov.llnl.wintap.core.infrastructure
                     Environment.GetEnvironmentVariable("WINTAP_EXPERIMENT_TRACE_BUDGET"));
                 return new BoundedAttributionTrace(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read),
                     limits.Capacity, limits.Records, limits.Bytes,
-                    Environment.GetEnvironmentVariable("WINTAP_EXPERIMENT_TRACE_FILE_PREFIX"));
+                    Environment.GetEnvironmentVariable("WINTAP_EXPERIMENT_TRACE_FILE_PREFIX"),
+                    Environment.GetEnvironmentVariable("WINTAP_EXPERIMENT_TRACE_CONTROL_PATH"),
+                    Environment.GetEnvironmentVariable("WINTAP_EXPERIMENT_TRACE_COMPACT") == "1");
             }
             catch (Exception ex)
             {
@@ -81,6 +84,7 @@ namespace gov.llnl.wintap.core.infrastructure
 
         internal static void Close()
         {
+            ResolverBurstDiagnostics.Close();
             if (!writer.IsValueCreated || writer.Value == null) return;
             bool finished = writer.Value.Close(TimeSpan.FromSeconds(2));
             try { WintapLogger.Log.Append($"Attribution trace: finished={finished},counts={JsonSerializer.Serialize(writer.Value.Snapshot())}; handoff is not durable output", LogLevel.Info); } catch { }
@@ -97,24 +101,25 @@ namespace gov.llnl.wintap.core.infrastructure
             null or "" => new Limits(1024, 100000, 32 * 1024 * 1024),
             "diagnostic" => new Limits(8192, 250000, 128 * 1024 * 1024),
             "delivery" => new Limits(32768, 250000, 128 * 1024 * 1024),
+            "compact" => new Limits(16, 32768, 32 * 1024 * 1024),
             _ => throw new ArgumentException("Trace budget must be empty, diagnostic or delivery; attribution capacity is unaffected")
         };
         private sealed record Identity(long Id);
-        private sealed record Receipt(long Sequence, long EventId, long UtcFiletime, long MonotonicTicks,
+        private readonly record struct Receipt(long Sequence, long EventId, long UtcFiletime, long MonotonicTicks,
             string Stage, int Attempt, int Pending, int Pid, long EventTime, string Stream,
             string Activity, string PidHash, string Path, int? EventCount, int? BytesRequested,
             long? FirstSeenEventTime, long? LastSeenEventTime,
             string SourceAddress, int? SourcePort, string DestinationAddress, int? DestinationPort, long? PacketSize);
-        private sealed record RowReceipt(long Sequence, long RowId, long UtcFiletime, long MonotonicTicks,
+        private readonly record struct RowReceipt(long Sequence, long RowId, long UtcFiletime, long MonotonicTicks,
             string Stage, int Pid, string Stream, string Activity, string PidHash, string Path,
             long? EventCount, long? BytesRequested, long? FirstSeenEventTime, long? LastSeenEventTime,
             string ConnId, string SourceAddress, long? SourcePort, string DestinationAddress,
             long? DestinationPort, long? PacketSize, string OutputPath);
-        private sealed record QueryReceipt(long Sequence, long UtcFiletime, long MonotonicTicks,
+        private readonly record struct QueryReceipt(long Sequence, long UtcFiletime, long MonotonicTicks,
             string Stage, string Serializer, string QueryPath, string QueryName, string StatementName, string Error);
-        private sealed record BoundaryReceipt(long Sequence, long UtcFiletime, long MonotonicTicks,
+        private readonly record struct BoundaryReceipt(long Sequence, long UtcFiletime, long MonotonicTicks,
             string Stage, string Component, long QueueDepth, long AcceptedTotal, int ActiveCallbacks, bool? Complete);
-        private sealed record ProjectionReceipt(long Sequence, long ProjectionId, long? RowId,
+        private readonly record struct ProjectionReceipt(long Sequence, long ProjectionId, long? RowId,
             long UtcFiletime, long MonotonicTicks, string Stage, int Pid, string Stream, string Activity,
             string PidHash, long? EventCount, long? FirstSeenEventTime, long? LastSeenEventTime,
             string SourceAddress, long? SourcePort, string DestinationAddress, long? DestinationPort,
@@ -129,17 +134,71 @@ namespace gov.llnl.wintap.core.infrastructure
         private long scopedOut;
         private long nextId, sequence, accepted, refused, written, byteRefused, errors, discardedOnError, truncated, bytes;
         private bool closed;
+        private int armed = 1;
+        private Socket control;
+        private readonly bool compact;
+        private struct Slot
+        {
+            internal byte Kind;
+            internal Receipt Message;
+            internal RowReceipt Row;
+            internal QueryReceipt Query;
+            internal BoundaryReceipt Boundary;
+            internal ProjectionReceipt Projection;
+            internal object Export() => Kind switch
+            { 1 => Message, 2 => Row, 3 => Query, 4 => Boundary, 5 => Projection, _ => throw new InvalidOperationException() };
+        }
+        private readonly Slot[] buffer;
+        private readonly Slot[] metadata;
+        private int metadataAccepted;
+        private long metadataRefused;
+        internal int SlotStorageBytes => Unsafe.SizeOf<Slot>();
+        private readonly TaskCompletionSource flush = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal BoundedAttributionTrace(Stream output, int capacity = 1024,
-            int maxRecords = 100000, long maxBytes = 32 * 1024 * 1024, string filePrefix = null)
+            int maxRecords = 100000, long maxBytes = 32 * 1024 * 1024, string filePrefix = null,
+            string controlPath = null, bool compact = false)
         {
             if (capacity < 1 || maxRecords < 1 || maxBytes < 4096) throw new ArgumentOutOfRangeException();
             this.maxRecords = maxRecords;
             this.maxBytes = maxBytes;
+            this.compact = compact;
+            // Conservative retained-memory envelope: slot + <=16 clipped strings + identity metadata.
+            // Each slot reserves 32 KiB, including bounded correlation references, not output bytes.
+            if (compact && (maxRecords > 65536 || maxRecords * 32768L > 2L * 1024 * 1024 * 1024))
+                throw new ArgumentOutOfRangeException(nameof(maxRecords));
+            buffer = compact ? new Slot[maxRecords] : null;
+            metadata = compact ? new Slot[256] : null;
             this.filePrefix = string.IsNullOrWhiteSpace(filePrefix) ? null : filePrefix.TrimEnd('/') + "/";
             if (this.filePrefix?.Length > 512) throw new ArgumentException("Trace file prefix exceeds 512 characters");
             queue = Channel.CreateBounded<object>(new BoundedChannelOptions(capacity)
                 { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+            if (!string.IsNullOrEmpty(controlPath))
+            {
+                armed = 0;
+                control = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
+                control.Bind(new UnixDomainSocketEndPoint(controlPath));
+                // One bounded datagram, no filesystem checks or retained payload per event.
+                var socket = control;
+                _ = Task.Run(() =>
+                {
+                    var buffer = new byte[16];
+                    try
+                    {
+                        while (true)
+                        {
+                            int n = socket.Receive(buffer);
+                            if (n == 1 && (buffer[0] == 0 || buffer[0] == 1))
+                            {
+                                SetArmed(buffer[0] == 1);
+                                RecordBoundary(buffer[0] == 1 ? "trace-window-armed" : "trace-window-disarmed", "trace-control");
+                            }
+                        }
+                    }
+                    catch (ObjectDisposedException) { }
+                    catch (SocketException) { if (!Snapshot().Closed) Interlocked.Increment(ref errors); }
+                });
+            }
             worker = Task.Run(async () =>
             {
                 bool processingReceipt = false;
@@ -147,6 +206,28 @@ namespace gov.llnl.wintap.core.infrastructure
                 {
                     using (output)
                     {
+                        if (compact)
+                        {
+                            await flush.Task;
+                            var frozen = new object[accepted + metadataAccepted];
+                            for (int i = 0; i < accepted; i++) frozen[i] = buffer[i].Export();
+                            for (int i = 0; i < metadataAccepted; i++) frozen[accepted + i] = metadata[i].Export();
+                            long SequenceOf(object value) => value switch
+                            { Receipt r => r.Sequence, RowReceipt r => r.Sequence, QueryReceipt r => r.Sequence,
+                              BoundaryReceipt r => r.Sequence, ProjectionReceipt r => r.Sequence, _ => 0 };
+                            Array.Sort(frozen, (a, b) => SequenceOf(a).CompareTo(SequenceOf(b)));
+                            for (int i = 0; i < frozen.Length; i++)
+                            {
+                                processingReceipt = true;
+                                byte[] line = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(frozen[i]) + "\n");
+                                if (Interlocked.Read(ref bytes) + line.Length > maxBytes - 2048)
+                                { Interlocked.Increment(ref byteRefused); processingReceipt = false; continue; }
+                                await output.WriteAsync(line);
+                                Interlocked.Add(ref bytes, line.Length);
+                                Interlocked.Increment(ref written);
+                                processingReceipt = false;
+                            }
+                        }
                         await foreach (var receipt in queue.Reader.ReadAllAsync())
                         {
                             processingReceipt = true;
@@ -162,7 +243,11 @@ namespace gov.llnl.wintap.core.infrastructure
                         byte[] summary = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
                         { Kind = "summary", RuleVersion = "attribution-trace-v2", StopwatchFrequency = Stopwatch.Frequency,
                             Limits = new { Capacity = capacity, MaxRecords = maxRecords, MaxBytes = maxBytes, StringLength = 512 },
-                            FilePrefix = this.filePrefix,
+                            FilePrefix = this.filePrefix, BurstScoped = controlPath != null, Compact = compact,
+                            DerivedRetainedMemoryCeilingBytes = compact ? (maxRecords + 256L) * 32768L : (long?)null,
+                            SlotStorageBytes = compact ? SlotStorageBytes : (int?)null,
+                            Metadata = new { Capacity = compact ? 256 : 0, Accepted = metadataAccepted, Refused = metadataRefused },
+                            FinalArmed = Volatile.Read(ref armed) != 0,
                             Counts = Snapshot(), DurableFateProven = false }) + "\n");
                         await output.WriteAsync(summary);
                         Interlocked.Add(ref bytes, summary.Length);
@@ -172,7 +257,9 @@ namespace gov.llnl.wintap.core.infrastructure
                 catch
                 {
                     Interlocked.Increment(ref errors);
-                    if (processingReceipt) Interlocked.Increment(ref discardedOnError);
+                    if (!compact && processingReceipt) Interlocked.Increment(ref discardedOnError);
+                    if (compact)
+                        Interlocked.Exchange(ref discardedOnError, accepted + metadataAccepted - written - byteRefused);
                     lock (gate) { closed = true; queue.Writer.TryComplete(); }
                     // Drop buffered receipts on I/O failure; do not retain failed histories.
                     while (queue.Reader.TryRead(out _)) Interlocked.Increment(ref discardedOnError);
@@ -191,10 +278,14 @@ namespace gov.llnl.wintap.core.infrastructure
         internal void Record(WintapMessage message, string stage, int attempt = 0, int pending = -1)
         {
             if (message == null) return;
+            if (Volatile.Read(ref armed) == 0 || OutOfScope(message.File?.Path) ||
+                (compact && message.TcpConnection != null && !Loopback(message.TcpConnection.SourceAddress, message.TcpConnection.DestinationAddress)))
+            { Interlocked.Increment(ref scopedOut); return; }
             try
             {
                 lock (gate)
                 {
+                    if (Volatile.Read(ref armed) == 0) { scopedOut++; return; }
                     if (closed || accepted >= maxRecords) { refused++; return; }
                     if (OutOfScope(message.File?.Path)) { scopedOut++; return; }
                     var id = identities.GetValue(message, _ => new Identity(++nextId));
@@ -206,15 +297,22 @@ namespace gov.llnl.wintap.core.infrastructure
                         Clip(message.TcpConnection?.SourceAddress), message.TcpConnection?.SourcePort,
                         Clip(message.TcpConnection?.DestinationAddress), message.TcpConnection?.DestinationPort,
                         message.TcpConnection?.PacketSize);
-                    if (queue.Writer.TryWrite(receipt)) accepted++;
+                    if (compact) { buffer[accepted++] = new Slot { Kind = 1, Message = receipt }; }
+                    else if (queue.Writer.TryWrite(receipt)) accepted++;
                     else refused++;
                 }
             }
             catch { Interlocked.Increment(ref errors); }
         }
 
-        private bool OutOfScope(string path) => filePrefix != null && path != null &&
-            !path.StartsWith(filePrefix, StringComparison.Ordinal);
+        private bool OutOfScope(string path) => path != null &&
+            ((filePrefix != null && !path.StartsWith(filePrefix, StringComparison.Ordinal)) ||
+             (compact && !path.Contains("/payload-", StringComparison.Ordinal)));
+
+        private static bool Loopback(string source, string destination) =>
+            source == "127.0.0.1" || destination == "127.0.0.1" || source == "::1" || destination == "::1";
+
+        internal void SetArmed(bool value) => Volatile.Write(ref armed, value ? 1 : 0);
 
         internal void RecordBoundary(string stage, string component, long depth = -1,
             long acceptedTotal = -1, int callbacks = -1, bool? complete = null)
@@ -223,10 +321,12 @@ namespace gov.llnl.wintap.core.infrastructure
             {
                 lock (gate)
                 {
-                    if (closed || accepted >= maxRecords) { refused++; return; }
+                    if (closed || (compact ? metadataAccepted >= metadata.Length : accepted >= maxRecords))
+                    { if (compact) metadataRefused++; else refused++; return; }
                     var receipt = new BoundaryReceipt(++sequence, DateTime.UtcNow.ToFileTimeUtc(), Stopwatch.GetTimestamp(),
                         Clip(stage), Clip(component), depth, acceptedTotal, callbacks, complete);
-                    if (queue.Writer.TryWrite(receipt)) accepted++;
+                    if (compact) { metadata[metadataAccepted++] = new Slot { Kind = 4, Boundary = receipt }; }
+                    else if (queue.Writer.TryWrite(receipt)) accepted++;
                     else refused++;
                 }
             }
@@ -240,10 +340,12 @@ namespace gov.llnl.wintap.core.infrastructure
             {
                 lock (gate)
                 {
-                    if (closed || accepted >= maxRecords) { refused++; return; }
+                    if (closed || (compact ? metadataAccepted >= metadata.Length : accepted >= maxRecords))
+                    { if (compact) metadataRefused++; else refused++; return; }
                     var receipt = new QueryReceipt(++sequence, DateTime.UtcNow.ToFileTimeUtc(), Stopwatch.GetTimestamp(),
                         Clip(stage), Clip(serializer), Clip(queryPath), Clip(queryName), Clip(statementName), Clip(error));
-                    if (queue.Writer.TryWrite(receipt)) accepted++;
+                    if (compact) { metadata[metadataAccepted++] = new Slot { Kind = 3, Query = receipt }; }
+                    else if (queue.Writer.TryWrite(receipt)) accepted++;
                     else refused++;
                 }
             }
@@ -253,10 +355,14 @@ namespace gov.llnl.wintap.core.infrastructure
         internal void RecordProjection(EventBean projection, string stage, ExpandoObject row = null, string error = null)
         {
             if (projection == null) return;
+            if (Volatile.Read(ref armed) == 0) { Interlocked.Increment(ref scopedOut); return; }
+            if (compact && !Loopback(projection["srcIp"]?.ToString(), projection["destIp"]?.ToString()))
+            { Interlocked.Increment(ref scopedOut); return; }
             try
             {
                 lock (gate)
                 {
+                    if (Volatile.Read(ref armed) == 0) { scopedOut++; return; }
                     if (closed || accepted >= maxRecords) { refused++; return; }
                     var id = identities.GetValue(projection, _ => new Identity(++nextId));
                     long? rowId = row == null ? null : identities.GetValue(row, _ => new Identity(++nextId)).Id;
@@ -267,7 +373,8 @@ namespace gov.llnl.wintap.core.infrastructure
                         Clip(projection["PidHash"]?.ToString()), Number("eventCount"), Number("firstSeen"), Number("lastSeen"),
                         Clip(projection["srcIp"]?.ToString()), Number("srcPort"), Clip(projection["destIp"]?.ToString()),
                         Number("destPort"), Number("packetSize"), Clip(error));
-                    if (queue.Writer.TryWrite(receipt)) accepted++;
+                    if (compact) { buffer[accepted++] = new Slot { Kind = 5, Projection = receipt }; }
+                    else if (queue.Writer.TryWrite(receipt)) accepted++;
                     else refused++;
                 }
             }
@@ -290,10 +397,17 @@ namespace gov.llnl.wintap.core.infrastructure
         internal void RecordRow(ExpandoObject row, string stage, string outputPath = null)
         {
             if (row == null) return;
+            if (Volatile.Read(ref armed) == 0) { Interlocked.Increment(ref scopedOut); return; }
+            var preview = (IDictionary<string, object>)row;
+            if (OutOfScope(Text(preview, "File_Path", "Path")) ||
+                (compact && Text(preview, "MessageType") == "PROCESS_CONN_INCR" &&
+                 !Loopback(Text(preview, "SourceIpAddressString"), Text(preview, "DestinationIpAddressString"))))
+            { Interlocked.Increment(ref scopedOut); return; }
             try
             {
                 lock (gate)
                 {
+                    if (Volatile.Read(ref armed) == 0) { scopedOut++; return; }
                     if (closed || accepted >= maxRecords) { refused++; return; }
                     var fields = (IDictionary<string, object>)row;
                     string path = Text(fields, "File_Path", "Path");
@@ -306,7 +420,8 @@ namespace gov.llnl.wintap.core.infrastructure
                         Number(fields, "FirstSeen", "FirstSeenMs", "EventTime"), Number(fields, "LastSeen", "LastSeenMs", "EventTime"),
                         Clip(Text(fields, "ConnId")), Clip(Text(fields, "SourceIpAddressString")), Number(fields, "SourcePort"),
                         Clip(Text(fields, "DestinationIpAddressString")), Number(fields, "DestinationPort"), Number(fields, "PacketSize"), Clip(outputPath));
-                    if (queue.Writer.TryWrite(receipt)) accepted++;
+                    if (compact) { buffer[accepted++] = new Slot { Kind = 2, Row = receipt }; }
+                    else if (queue.Writer.TryWrite(receipt)) accepted++;
                     else refused++;
                 }
             }
@@ -315,7 +430,7 @@ namespace gov.llnl.wintap.core.infrastructure
 
         internal Counts Snapshot()
         {
-            lock (gate) return new Counts(accepted, refused, Interlocked.Read(ref written),
+            lock (gate) return new Counts(accepted + metadataAccepted, refused + metadataRefused, Interlocked.Read(ref written),
                 Interlocked.Read(ref byteRefused), Interlocked.Read(ref errors), Interlocked.Read(ref discardedOnError), Interlocked.Read(ref truncated),
                 Interlocked.Read(ref bytes), closed, scopedOut);
         }
@@ -323,6 +438,8 @@ namespace gov.llnl.wintap.core.infrastructure
         internal bool Close(TimeSpan timeout)
         {
             lock (gate) { closed = true; queue.Writer.TryComplete(); }
+            control?.Dispose();
+            flush.TrySetResult();
             return worker.Wait(timeout);
         }
     }

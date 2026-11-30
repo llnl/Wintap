@@ -21,9 +21,14 @@ def main():
     for path in workload.glob('batch-*/expected.json'):
         pairs.extend(json.loads(path.read_text())['pairs'])
     host = manifest['host']['hostname'].upper()
-    boot = int(next(x.split()[1] for x in Path('/proc/stat').read_text().splitlines() if x.startswith('btime ')))
+    captured_boot = manifest['host'].get('boot')
+    if not captured_boot or 'epoch_seconds' not in captured_boot or 'clock_ticks_per_second' not in captured_boot:
+        raise ValueError('Captured boot epoch/tick rate required; legacy captures need explicit evidence migration')
+    boot = captured_boot['epoch_seconds']
 
     def identity(info):
+        if info['clock_ticks_per_second'] != captured_boot['clock_ticks_per_second']:
+            raise ValueError('Oracle tick rate differs from captured boot metadata')
         ft = (boot + 11644473600) * 10000000 + info['start_ticks'] * 10000000 // info['clock_ticks_per_second']
         raw = hashlib.md5(f"Process_ID`llnl`{ft}`{host}`{info['pid']}`".encode()).hexdigest().upper()
         return hashlib.md5(f'N`Process`{raw}`'.encode()).hexdigest().upper()
@@ -80,7 +85,7 @@ def main():
             'exact_owner_paths': len(seen_paths & expected_paths), 'expected_owner_paths': len(expected_paths),
             'activities': dict(collections.Counter(x[3] for x in controlled))}
     result['limitations'] = [
-        'Birth conversion uses current VM boot epoch; run on the capture VM before reboot.',
+        'Birth conversion uses captured boot epoch and validated oracle tick rate.',
         'Lifecycle checks establish presence, not exactly-once or all fork/exec/Stop lineage.',
         'File/TCP presence does not establish operation, connection or byte conservation.']
     (root / 'independent-process-readback.json').write_text(json.dumps(result, indent=2))

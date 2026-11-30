@@ -15,9 +15,14 @@ def main():
     args = parser.parse_args()
     root = Path(args.root)
     manifest = json.loads((root / 'workload/run/manifest.json').read_text())
-    boot = int(next(x.split()[1] for x in Path('/proc/stat').read_text().splitlines() if x.startswith('btime ')))
+    captured_boot = manifest['host'].get('boot')
+    if not captured_boot or 'epoch_seconds' not in captured_boot or 'clock_ticks_per_second' not in captured_boot:
+        raise ValueError('Captured boot epoch/tick rate required; legacy captures need explicit evidence migration')
+    boot = captured_boot['epoch_seconds']
     host = manifest['host']['hostname'].upper()
     def identity(info):
+        if info['clock_ticks_per_second'] != captured_boot['clock_ticks_per_second']:
+            raise ValueError('Oracle tick rate differs from captured boot metadata')
         ft = (boot + 11644473600) * 10000000 + info['start_ticks'] * 10000000 // info['clock_ticks_per_second']
         h = hashlib.md5(f"Process_ID`llnl`{ft}`{host}`{info['pid']}`".encode()).hexdigest().upper()
         return hashlib.md5(f'N`Process`{h}`'.encode()).hexdigest().upper()
@@ -66,7 +71,7 @@ def main():
             'Requested-at-entry bytes are not successful-transfer byte conservation.',
             'Read may include EOF or additional requests; event-count equality is not assumed.',
             'Missing activity is not classified as kernel, managed or projection loss.',
-            'Birth conversion requires capture VM before reboot.']}
+            'Birth conversion uses captured boot epoch and validated oracle tick rate.']}
     (root / 'independent-interval-readback.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
 

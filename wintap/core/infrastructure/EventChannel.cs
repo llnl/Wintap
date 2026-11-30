@@ -384,9 +384,8 @@ namespace gov.llnl.wintap.core.infrastructure
                         {
                             // Never substitute event time for process-start time. An unresolved
                             // owner gets the explicit unknown identity, not a fabricated instance.
-                            var fallbackPidHash = _processResolver.GetPidHash(streamedEvent.PID, eventTimeUtc);
-                            streamedEvent.PidHash = fallbackPidHash ?? UnknownPidHash.Value;
-                            streamedEvent.ProcessName = "Unknown";
+                            var fallbackPidHash = EventOwnerSelection.ApplyFallback(
+                                _processResolver, streamedEvent, eventTimeUtc, static () => UnknownPidHash.Value);
                             AttributionTrace.Record(streamedEvent, "owner-fallback", attributionRetryAttempt);
 
                             // Log only once per PID to avoid log floods.

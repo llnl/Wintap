@@ -19,10 +19,13 @@ def main():
     p.add_argument('--publish', required=True)
     p.add_argument('--config', required=True)
     p.add_argument('--duration', type=int, default=1200)
+    p.add_argument('--batch-count', type=int, help='Fixed-count burst comparison instead of duration cutoff')
     p.add_argument('--trace', action='store_true', help='Bounded diagnostic trace; not an acceptance run')
     p.add_argument('--post-workload-seconds', type=float, default=0,
                    help='Diagnostic context-window wait; not shutdown-drain qualification')
     a = p.parse_args()
+    if a.batch_count is not None and a.batch_count < 1:
+        p.error('--batch-count must be positive')
     if not 0 <= a.post_workload_seconds <= 30:
         p.error('--post-workload-seconds must be between 0 and 30')
     root = Path(a.root)
@@ -39,9 +42,13 @@ def main():
     if a.trace:
         env.update(WINTAP_EXPERIMENT_ATTRIBUTION_TRACE_PATH=str(root / 'attribution.jsonl'),
                    WINTAP_EXPERIMENT_TRACE_BUDGET='delivery',
-                   WINTAP_EXPERIMENT_TRACE_FILE_PREFIX=str(root / 'workload/run'))
+                    WINTAP_EXPERIMENT_TRACE_FILE_PREFIX=str(root / 'workload/run'))
+        env['WINTAP_EXPERIMENT_TRACE_CONTROL_PATH'] = str(root / 'trace-control.sock')
+        if env.get('WINTAP_EXPERIMENT_TRACE_COMPACT') == '1':
+            env['WINTAP_EXPERIMENT_TRACE_BUDGET'] = 'compact'
     source = Path(__file__).resolve().parent / 'linux_mixed_sensor_soak.py'
-    manifest = {'duration': a.duration, 'environment': {k: v for k, v in env.items() if k.startswith('WINTAP_')},
+    manifest = {'duration': a.duration, 'batch_count': a.batch_count,
+                'environment': {k: v for k, v in env.items() if k.startswith('WINTAP_')},
                 'binary_sha256': hashlib.sha256((publish / 'Lintap.dll').read_bytes()).hexdigest(),
                 'workload_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
                 'tracers': {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in (publish / 'tracers').glob('*.o')}}
@@ -93,8 +100,9 @@ def main():
                 raise RuntimeError('capability startup deadline exceeded')
             workload = subprocess.run([sys.executable, str(source), '--output', str(root / 'workload/run'),
                                        '--duration-seconds', str(a.duration), '--pairs-per-batch', '16',
-                                       '--burst-pairs', '128', '--burst-every', '20', '--interval-seconds', '3'],
-                                      cwd=source.parent.parent, capture_output=True, text=True)
+                                       '--burst-pairs', '128', '--burst-every', '20', '--interval-seconds', '3'] +
+                                       (['--batch-count', str(a.batch_count)] if a.batch_count is not None else []),
+                                       cwd=source.parent.parent, env=env, capture_output=True, text=True)
             (root / 'workload-console.log').write_text(workload.stdout + workload.stderr)
             manifest['workload_status'] = workload.returncode
             manifest['post_workload_seconds'] = a.post_workload_seconds

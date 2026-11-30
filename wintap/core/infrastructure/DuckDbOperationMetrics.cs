@@ -24,6 +24,13 @@ namespace gov.llnl.wintap.core.infrastructure
         ResolverSqlRegisterProcess,
         ResolverSqlGetPidHash,
         ResolverSqlOther,
+        ResolverClosedSnapshotHit,
+        ResolverClosedSqlHit,
+        ResolverSnapshotQualifiedMiss,
+        ResolverRegisterFork,
+        ResolverRegisterExec,
+        ResolverRegisterRefresh,
+        ResolverRegisterStop,
         Count
     }
 
@@ -200,6 +207,13 @@ namespace gov.llnl.wintap.core.infrastructure
                 case DuckDbOperation.ResolverSqlRegisterProcess: return "resolver.sql_register_process";
                 case DuckDbOperation.ResolverSqlGetPidHash: return "resolver.sql_get_pid_hash";
                 case DuckDbOperation.ResolverSqlOther: return "resolver.sql_other";
+                case DuckDbOperation.ResolverClosedSnapshotHit: return "resolver.closed_snapshot_hit";
+                case DuckDbOperation.ResolverClosedSqlHit: return "resolver.closed_sql_hit";
+                case DuckDbOperation.ResolverSnapshotQualifiedMiss: return "resolver.snapshot_qualified_miss";
+                case DuckDbOperation.ResolverRegisterFork: return "resolver.register_fork";
+                case DuckDbOperation.ResolverRegisterExec: return "resolver.register_exec";
+                case DuckDbOperation.ResolverRegisterRefresh: return "resolver.register_refresh";
+                case DuckDbOperation.ResolverRegisterStop: return "resolver.register_stop";
                 default: return "unknown";
             }
         }
@@ -238,7 +252,12 @@ namespace gov.llnl.wintap.core.infrastructure
             {
                 if (_operation > 0)
                 {
-                    Record(_operation - 1, Stopwatch.GetTimestamp() - _startedAt, _reportWhenStopped);
+                    long ended = Stopwatch.GetTimestamp();
+                    if ((_operation - 1) == (int)DuckDbOperation.ResolverSqlResolveAtTime ||
+                        (_operation - 1) == (int)DuckDbOperation.ResolverSqlRegisterProcess ||
+                        (_operation - 1) == (int)DuckDbOperation.ResolverSqlOther)
+                        ResolverBurstDiagnostics.Sql(((DuckDbOperation)(_operation - 1)).ToString(), _startedAt, ended);
+                    Record(_operation - 1, ended - _startedAt, _reportWhenStopped);
                 }
             }
 

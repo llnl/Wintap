@@ -194,6 +194,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--duration-seconds", type=int, default=1200)
+    parser.add_argument("--batch-count", type=int,
+                        help="Fixed-count comparison; replaces duration cutoff without changing batch pattern")
     parser.add_argument("--interval-seconds", type=float, default=3)
     parser.add_argument("--pairs-per-batch", type=int, default=16)
     parser.add_argument("--burst-every", type=int, default=20)
@@ -201,6 +203,8 @@ def main() -> int:
     parser.add_argument("--tcp", action=argparse.BooleanOptionalAction, default=True,
                         help="include acknowledged loopback TCP exchanges (default: enabled)")
     args = parser.parse_args()
+    if args.batch_count is not None and args.batch_count < 1:
+        parser.error("batch count must be positive")
     if not sys.platform.startswith("linux"):
         parser.error("the workload requires Linux fork and /proc semantics")
     if args.duration_seconds < 1 or args.interval_seconds < 0 or args.pairs_per_batch < 1 or args.burst_every < 1:
@@ -228,12 +232,19 @@ def main() -> int:
     workload_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     run_id = str(uuid.uuid4())
     host = {"hostname": os.uname().nodename, "kernel": os.uname().release, "architecture": os.uname().machine,
-            "pid": os.getpid(), "start": process_identity(os.getpid()), "python": sys.version}
+             "pid": os.getpid(), "start": process_identity(os.getpid()), "python": sys.version}
+    host['boot'] = {
+        'id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        'epoch_seconds': int(next(x.split()[1] for x in Path('/proc/stat').read_text().splitlines()
+                                  if x.startswith('btime '))),
+        'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'),
+        'sample_utc_ns': time.time_ns(), 'sample_monotonic_ns': time.monotonic_ns()}
     manifest = {"version": VERSION, "run_id": run_id, "host": host,
                 "source": {"git_revision": git_revision, "dirty_status": status,
                            "dirty_tree_content_sha256": diff_hash.hexdigest(),
                            "workload_sha256": workload_hash},
-                "requested": {"duration_seconds": args.duration_seconds, "interval_seconds": args.interval_seconds,
+                "requested": {"duration_seconds": args.duration_seconds, "batch_count": args.batch_count,
+                               "interval_seconds": args.interval_seconds,
                               "pairs_per_batch": args.pairs_per_batch, "burst_every": args.burst_every,
                               "burst_pairs": args.burst_pairs, "tcp_acknowledged": args.tcp},
                 "start_utc_ns": time.time_ns(), "start_monotonic_ns": time.monotonic_ns(),
@@ -243,8 +254,17 @@ def main() -> int:
     deadline = time.monotonic() + args.duration_seconds
     batch_index = 0
     try:
-        while time.monotonic() < deadline:
+        while (batch_index < args.batch_count if args.batch_count is not None else time.monotonic() < deadline):
             count = args.burst_pairs if (batch_index + 1) % args.burst_every == 0 else args.pairs_per_batch
+            trace_control = os.environ.get('WINTAP_EXPERIMENT_TRACE_CONTROL_PATH')
+            if trace_control and batch_index in (19, 23):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+                    control.sendto(bytes([1 if batch_index == 19 else 0]), trace_control)
+            diagnostic_path = os.environ.get('WINTAP_EXPERIMENT_RESOLVER_BURST_PATH')
+            if diagnostic_path and batch_index == 19:
+                Path(diagnostic_path + '.armed').touch()
+            if diagnostic_path and batch_index == 23:
+                Path(diagnostic_path + '.armed').unlink(missing_ok=True)
             batch = run_batch(args.output, count, batch_index, manifest["actual_pairs"], args.tcp)
             batch["rate_pairs_per_second"] = count / max((batch["end_monotonic_ns"] - batch["start_monotonic_ns"]) / 1e9, 1e-9)
             manifest["batches"].append({k: v for k, v in batch.items() if k != "pairs"})
