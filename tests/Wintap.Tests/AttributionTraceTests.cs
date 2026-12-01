@@ -24,6 +24,25 @@ namespace Wintap.Tests
         { File = new WintapMessage.FileActivityObject { Path = "/proof", EventCount = 7, BytesRequested = 12 } };
 
         [Fact]
+        public void DisarmedMessagesDoNotSpendBudgetButMetadataSurvives()
+        {
+            var stream = new MemoryStream();
+            var trace = new BoundedAttributionTrace(stream);
+            trace.SetArmed(false);
+            trace.Record(Message(), "startup-message");
+            trace.RecordBoundary("setup", "fixture");
+            trace.SetArmed(true);
+            trace.Record(Message(), "burst-message");
+            trace.SetArmed(false);
+            trace.Record(Message(), "later-message");
+            trace.RecordBoundary("shutdown", "fixture");
+            Assert.True(trace.Close(TimeSpan.FromSeconds(2)));
+            Assert.Equal(3, trace.Snapshot().Written);
+            Assert.Equal(2, trace.Snapshot().ScopedOut);
+            Assert.Equal(0, trace.Snapshot().Refused);
+        }
+
+        [Fact]
         public void RetryReceiptsReuseObjectIdWithoutMutatingPayload()
         {
             var stream = new MemoryStream();

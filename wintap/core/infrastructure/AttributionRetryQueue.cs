@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using gov.llnl.wintap.collect.models;
 
@@ -16,6 +17,7 @@ namespace gov.llnl.wintap.core.infrastructure
         // by the queue capacity, before emitting an Unknown identity.
         internal const int MaxAttempts = 10;
         internal const int DefaultCapacity = 1024;
+        private static readonly long[] ResidenceBoundsMs = { 0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000 };
 
         internal static int ExperimentalCapacity(string configured, bool isLinux)
         {
@@ -30,7 +32,7 @@ namespace gov.llnl.wintap.core.infrastructure
             };
         }
         private readonly object gate = new object(), pumpGate = new object();
-        private readonly Queue<(WintapMessage Message, int Attempt, long Due)> pending = new();
+        private readonly Queue<(WintapMessage Message, int Attempt, long Due, long EnqueuedAt)> pending = new();
         private readonly Action<WintapMessage, int> retry;
         private readonly Action<Exception> onError;
         private readonly Action<WintapMessage, string, int, int> observer;
@@ -44,11 +46,14 @@ namespace gov.llnl.wintap.core.infrastructure
         // Cumulative, bounded by configured enum streams; no PID/path payloads.
         internal sealed record Diagnostics(WintapMessage.MessageTypeEnum Stream,
             long Scheduled, long CapacityRefused, long StoppedRefused, long Exhausted,
-            long Invoked, long CallbackErrors, long ShutdownInvoked, int Pending, int HighWater);
+            long Invoked, long CallbackErrors, long ShutdownInvoked, int Pending, int HighWater,
+            long ResidenceSamples, double ResidenceMeanMs, double ResidenceMaxMs,
+            string ResidenceP50Ms, string ResidenceP95Ms, string ResidenceP99Ms);
         private sealed class Counts
         {
             internal long Scheduled, CapacityRefused, StoppedRefused, Exhausted,
-                Invoked, CallbackErrors, ShutdownInvoked;
+                Invoked, CallbackErrors, ShutdownInvoked, ResidenceSamples, ResidenceTicks, ResidenceMaxTicks;
+            internal readonly long[] ResidenceHistogram = new long[ResidenceBoundsMs.Length + 1];
             internal int Pending, HighWater;
         }
 
@@ -62,7 +67,12 @@ namespace gov.llnl.wintap.core.infrastructure
                     var c = pair.Value;
                     result.Add(new Diagnostics(pair.Key, c.Scheduled, c.CapacityRefused,
                         c.StoppedRefused, c.Exhausted, c.Invoked, c.CallbackErrors,
-                        c.ShutdownInvoked, c.Pending, c.HighWater));
+                        c.ShutdownInvoked, c.Pending, c.HighWater, c.ResidenceSamples,
+                        c.ResidenceSamples == 0 ? 0 : c.ResidenceTicks * 1000.0 / Stopwatch.Frequency / c.ResidenceSamples,
+                        c.ResidenceMaxTicks * 1000.0 / Stopwatch.Frequency,
+                        ResidenceQuantile(c.ResidenceHistogram, c.ResidenceSamples, .50),
+                        ResidenceQuantile(c.ResidenceHistogram, c.ResidenceSamples, .95),
+                        ResidenceQuantile(c.ResidenceHistogram, c.ResidenceSamples, .99)));
                 }
                 return result.ToArray();
             }
@@ -71,9 +81,13 @@ namespace gov.llnl.wintap.core.infrastructure
         internal AttributionRetryQueue(Action<WintapMessage, int> retry,
             int capacity = DefaultCapacity, Func<long> clock = null, bool startTimer = true,
             Action<Exception> onError = null, string enabledStreams = null,
-            Action<WintapMessage, string, int, int> observer = null)
+            Action<WintapMessage, string, int, int> observer = null, bool processParentsOnly = false)
         {
-            streams = ParseStreams(enabledStreams);
+            // Parent retries use a separate bounded queue; Process remains invalid
+            // in the configurable owner-retry stream list.
+            streams = processParentsOnly
+                ? new HashSet<WintapMessage.MessageTypeEnum> { WintapMessage.MessageTypeEnum.Process }
+                : ParseStreams(enabledStreams);
             foreach (var stream in streams) counts.Add(stream, new Counts());
             this.retry = retry ?? throw new ArgumentNullException(nameof(retry));
             this.capacity = Math.Max(0, capacity);
@@ -115,7 +129,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 if (stopped) { c.StoppedRefused++; Observe(message, "retry-stopped-refused", completedAttempts); return false; }
                 if (completedAttempts >= MaxAttempts) { c.Exhausted++; Observe(message, "retry-exhausted", completedAttempts); return false; }
                 if (pending.Count >= capacity) { c.CapacityRefused++; Observe(message, "retry-capacity-refused", completedAttempts); return false; }
-                pending.Enqueue((message, completedAttempts + 1, clock() + 1000));
+                pending.Enqueue((message, completedAttempts + 1, clock() + 1000, Stopwatch.GetTimestamp()));
                 c.Scheduled++;
                 c.Pending++;
                 c.HighWater = Math.Max(c.HighWater, c.Pending);
@@ -134,13 +148,14 @@ namespace gov.llnl.wintap.core.infrastructure
                 lock (gate) remaining = pending.Count;
                 while (remaining-- > 0)
                 {
-                    (WintapMessage Message, int Attempt, long Due) item;
+                    (WintapMessage Message, int Attempt, long Due, long EnqueuedAt) item;
                     lock (gate)
                     {
                         if (stopped || pending.Count == 0 || pending.Peek().Due > clock()) break;
                         item = pending.Dequeue();
                         counts[item.Message.MessageType].Pending--;
                     }
+                    RecordResidence(item.Message.MessageType, item.EnqueuedAt);
                     Invoke(item.Message, item.Attempt);
                 }
             }
@@ -152,19 +167,23 @@ namespace gov.llnl.wintap.core.infrastructure
             timer?.Dispose();
             lock (pumpGate)
             {
-                List<WintapMessage> drain = new();
+                List<(WintapMessage Message, long EnqueuedAt)> drain = new();
                 lock (gate)
                 {
                     stopped = true;
                     while (pending.Count > 0)
                     {
-                        var message = pending.Dequeue().Message;
-                        counts[message.MessageType].Pending--;
-                        drain.Add(message);
+                        var item = pending.Dequeue();
+                        counts[item.Message.MessageType].Pending--;
+                        drain.Add((item.Message, item.EnqueuedAt));
                     }
                 }
                 // One final attempt with the best available identity; no requeue on shutdown.
-                foreach (var message in drain) Invoke(message, MaxAttempts, shutdown: true);
+                foreach (var item in drain)
+                {
+                    RecordResidence(item.Message.MessageType, item.EnqueuedAt);
+                    Invoke(item.Message, MaxAttempts, shutdown: true);
+                }
             }
         }
 
@@ -183,6 +202,35 @@ namespace gov.llnl.wintap.core.infrastructure
                 lock (gate) Observe(message, "retry-callback-error", attempt);
                 try { onError?.Invoke(ex); } catch { }
             }
+        }
+
+        private void RecordResidence(WintapMessage.MessageTypeEnum stream, long enqueuedAt)
+        {
+            long elapsed = Math.Max(0, Stopwatch.GetTimestamp() - enqueuedAt);
+            lock (gate)
+            {
+                Counts c = counts[stream];
+                c.ResidenceSamples++;
+                c.ResidenceTicks += elapsed;
+                c.ResidenceMaxTicks = Math.Max(c.ResidenceMaxTicks, elapsed);
+                long elapsedMs = elapsed * 1000 / Stopwatch.Frequency;
+                int bucket = 0;
+                while (bucket < ResidenceBoundsMs.Length && elapsedMs > ResidenceBoundsMs[bucket]) bucket++;
+                c.ResidenceHistogram[bucket]++;
+            }
+        }
+
+        private static string ResidenceQuantile(long[] histogram, long samples, double quantile)
+        {
+            if (samples == 0) return "none";
+            long target = (long)Math.Ceiling(samples * quantile), seen = 0;
+            for (int i = 0; i < histogram.Length; i++)
+            {
+                seen += histogram[i];
+                if (seen >= target)
+                    return i >= ResidenceBoundsMs.Length ? $">{ResidenceBoundsMs[^1]}" : $"<={ResidenceBoundsMs[i]}";
+            }
+            return "none";
         }
 
         // Diagnostic observer cannot change admission or callback behavior. Called under gate.

@@ -19,10 +19,18 @@ namespace gov.llnl.wintap.core.infrastructure
         ResolverGetAllProcesses,
         ResolverDbLockWait,
         ResolverDbLockHold,
+        ResolverProcfsFallback,
         ResolverSqlResolveAtTime,
         ResolverSqlRegisterProcess,
         ResolverSqlGetPidHash,
         ResolverSqlOther,
+        ResolverClosedSnapshotHit,
+        ResolverClosedSqlHit,
+        ResolverSnapshotQualifiedMiss,
+        ResolverRegisterFork,
+        ResolverRegisterExec,
+        ResolverRegisterRefresh,
+        ResolverRegisterStop,
         Count
     }
 
@@ -34,6 +42,7 @@ namespace gov.llnl.wintap.core.infrastructure
     internal static class DuckDbOperationMetrics
     {
         private const long ReportIntervalSeconds = 60;
+        private static readonly long[] HistogramBoundsMs = { 0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000 };
         private static readonly bool Enabled = IsEnabled();
         private static readonly Counter[] Counters = CreateCounters();
         private static long _nextReportTimestamp = Stopwatch.GetTimestamp() +
@@ -80,6 +89,11 @@ namespace gov.llnl.wintap.core.infrastructure
                 previousMax = observed;
             }
 
+            long elapsedMs = Math.Max(0, elapsedTicks * 1000 / Stopwatch.Frequency);
+            int bucket = 0;
+            while (bucket < HistogramBoundsMs.Length && elapsedMs > HistogramBoundsMs[bucket]) bucket++;
+            Interlocked.Increment(ref counter.Histogram[bucket]);
+
             if (report)
             {
                 TryReport();
@@ -114,6 +128,13 @@ namespace gov.llnl.wintap.core.infrastructure
                     long elapsedTicks = Interlocked.Exchange(ref counter.ElapsedTicks, 0);
                     long maxTicks = Interlocked.Exchange(ref counter.MaxTicks, 0);
                     long failures = Interlocked.Exchange(ref counter.Failures, 0);
+                    long[] histogram = new long[counter.Histogram.Length];
+                    long samples = 0;
+                    for (int bucket = 0; bucket < histogram.Length; bucket++)
+                    {
+                        histogram[bucket] = Interlocked.Exchange(ref counter.Histogram[bucket], 0);
+                        samples += histogram[bucket];
+                    }
                     if (calls == 0 && failures == 0)
                     {
                         continue;
@@ -131,6 +152,9 @@ namespace gov.llnl.wintap.core.infrastructure
                         .Append(" total_ms=").Append(totalMs.ToString("F1", CultureInfo.InvariantCulture))
                         .Append(" avg_ms=").Append(averageMs.ToString("F3", CultureInfo.InvariantCulture))
                         .Append(" max_ms=").Append(ToMilliseconds(maxTicks).ToString("F1", CultureInfo.InvariantCulture))
+                        .Append(" p50_bucket_ms=").Append(QuantileBucket(histogram, samples, .50))
+                        .Append(" p95_bucket_ms=").Append(QuantileBucket(histogram, samples, .95))
+                        .Append(" p99_bucket_ms=").Append(QuantileBucket(histogram, samples, .99))
                         .Append(" failures=").Append(failures);
                 }
 
@@ -150,6 +174,19 @@ namespace gov.llnl.wintap.core.infrastructure
             return stopwatchTicks * 1000.0 / Stopwatch.Frequency;
         }
 
+        private static string QuantileBucket(long[] histogram, long samples, double quantile)
+        {
+            if (samples == 0) return "none";
+            long target = (long)Math.Ceiling(samples * quantile), seen = 0;
+            for (int i = 0; i < histogram.Length; i++)
+            {
+                seen += histogram[i];
+                if (seen >= target)
+                    return i >= HistogramBoundsMs.Length ? $">{HistogramBoundsMs[^1]}" : $"<={HistogramBoundsMs[i]}";
+            }
+            return "none";
+        }
+
         private static string OperationName(DuckDbOperation operation)
         {
             switch (operation)
@@ -165,16 +202,25 @@ namespace gov.llnl.wintap.core.infrastructure
                 case DuckDbOperation.ResolverGetAllProcesses: return "resolver.get_all_processes";
                 case DuckDbOperation.ResolverDbLockWait: return "resolver.db_lock_wait";
                 case DuckDbOperation.ResolverDbLockHold: return "resolver.db_lock_hold";
+                case DuckDbOperation.ResolverProcfsFallback: return "resolver.procfs_fallback";
                 case DuckDbOperation.ResolverSqlResolveAtTime: return "resolver.sql_resolve_at_time";
                 case DuckDbOperation.ResolverSqlRegisterProcess: return "resolver.sql_register_process";
                 case DuckDbOperation.ResolverSqlGetPidHash: return "resolver.sql_get_pid_hash";
                 case DuckDbOperation.ResolverSqlOther: return "resolver.sql_other";
+                case DuckDbOperation.ResolverClosedSnapshotHit: return "resolver.closed_snapshot_hit";
+                case DuckDbOperation.ResolverClosedSqlHit: return "resolver.closed_sql_hit";
+                case DuckDbOperation.ResolverSnapshotQualifiedMiss: return "resolver.snapshot_qualified_miss";
+                case DuckDbOperation.ResolverRegisterFork: return "resolver.register_fork";
+                case DuckDbOperation.ResolverRegisterExec: return "resolver.register_exec";
+                case DuckDbOperation.ResolverRegisterRefresh: return "resolver.register_refresh";
+                case DuckDbOperation.ResolverRegisterStop: return "resolver.register_stop";
                 default: return "unknown";
             }
         }
 
         private sealed class Counter
         {
+            internal readonly long[] Histogram = new long[HistogramBoundsMs.Length + 1];
             internal long Calls;
             internal long ElapsedTicks;
             internal long MaxTicks;
@@ -206,7 +252,12 @@ namespace gov.llnl.wintap.core.infrastructure
             {
                 if (_operation > 0)
                 {
-                    Record(_operation - 1, Stopwatch.GetTimestamp() - _startedAt, _reportWhenStopped);
+                    long ended = Stopwatch.GetTimestamp();
+                    if ((_operation - 1) == (int)DuckDbOperation.ResolverSqlResolveAtTime ||
+                        (_operation - 1) == (int)DuckDbOperation.ResolverSqlRegisterProcess ||
+                        (_operation - 1) == (int)DuckDbOperation.ResolverSqlOther)
+                        ResolverBurstDiagnostics.Sql(((DuckDbOperation)(_operation - 1)).ToString(), _startedAt, ended);
+                    Record(_operation - 1, ended - _startedAt, _reportWhenStopped);
                 }
             }
 

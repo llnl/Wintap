@@ -33,6 +33,7 @@ namespace gov.llnl.wintap.core.infrastructure
         private readonly object _dbLock = new object();
         private readonly ConcurrentDictionary<int, ActiveProcessCacheEntry> _activeProcesses = new ConcurrentDictionary<int, ActiveProcessCacheEntry>();
         private readonly BoundedEventTimeCache<ProcessRecord> _historicalIdentityCache;
+        private readonly ProcessLookupSnapshotCache _lookupSnapshots;
         private string agentId;
         private readonly string sessionId;
         private readonly Dictionary<int, List<PendingExit>> _pendingExits = new Dictionary<int, List<PendingExit>>();
@@ -136,6 +137,7 @@ namespace gov.llnl.wintap.core.infrastructure
             _historicalIdentityCacheCapacity = GetConfiguredInt(
                 "WINTAP_PROCESS_HISTORICAL_IDENTITY_CACHE_ENTRIES", 32768, 0, 262144);
             _historicalIdentityCache = new BoundedEventTimeCache<ProcessRecord>(_historicalIdentityCacheCapacity);
+            _lookupSnapshots = new ProcessLookupSnapshotCache(OperatingSystem.IsLinux() ? 2048 : 0);
             InitializeDatabase();
 
             WintapLogger.Log.Append("BackupDatabaseManager initialized for WintapCoreSvcMgr.exe", LogLevel.Info);
@@ -148,6 +150,7 @@ namespace gov.llnl.wintap.core.infrastructure
             WintapLogger.Log.Append(
                 $"ProcessResolver historical identity cache: capacity={_historicalIdentityCacheCapacity}",
                 LogLevel.Info);
+            WintapLogger.Log.Append("ProcessResolver identity snapshots: Linux-only,capacity=2048,lifetimes_per_pid=16,ttl_ms=100", LogLevel.Info);
             WintapLogger.Log.Append("═══════════════════════════════════════════", LogLevel.Info);
         }
 
@@ -180,6 +183,7 @@ namespace gov.llnl.wintap.core.infrastructure
             _telemetryDetailEnabled = false;
             _historicalIdentityCacheCapacity = historicalIdentityCacheCapacity;
             _historicalIdentityCache = new BoundedEventTimeCache<ProcessRecord>(historicalIdentityCacheCapacity);
+            _lookupSnapshots = new ProcessLookupSnapshotCache(historicalIdentityCacheCapacity == 0 ? 0 : 2048);
             _nextMaintenanceUtc = enableMaintenance ? DateTime.MinValue : DateTime.MaxValue;
         }
 
@@ -237,8 +241,10 @@ namespace gov.llnl.wintap.core.infrastructure
         {
             using var operationTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverResolveAtTime);
             var lockWaitTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockWait, reportWhenStopped: false);
+            using (var burst = ResolverBurstDiagnostics.Request(_dbLock))
             lock (_dbLock)
             {
+                burst?.Acquired();
                 lockWaitTiming.Stop();
                 using var lockHoldTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockHold, reportWhenStopped: false);
                 MaybeRunMaintenanceLocked(_maintenanceClock());
@@ -335,7 +341,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 return cached;
             }
 
-            ProcessRecord resolved = ResolveProcessAtTime(pid, eventTime);
+            ProcessRecord resolved = ResolveSnapshotAtTime(pid, eventTime);
             if (resolved == null && _historicalIdentityCache.TryGetWithoutCounting(pid, eventTime, out cached))
             {
                 // Maintenance may have moved the matching row into the cache
@@ -352,6 +358,95 @@ namespace gov.llnl.wintap.core.infrastructure
                     resolved.ExitTime.Value);
             }
             return resolved;
+        }
+
+        // Used only by identity/hash consumers. Full metadata/history callers keep
+        // their existing durable path. The bounded snapshot includes distinct births,
+        // not a PID-only identity or an adjustable lifetime tolerance.
+        private ProcessRecord ResolveSnapshotAtTime(int pid, DateTime eventTime)
+        {
+            if (!OperatingSystem.IsLinux()) return ResolveProcessAtTime(pid, eventTime);
+            DateTime utc = eventTime.ToUniversalTime();
+            if (_lookupSnapshots.TryGet(pid, utc, out var cached))
+            {
+                ObserveSnapshotResult(cached);
+                return cached;
+            }
+            var wait = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockWait, reportWhenStopped: false);
+            using (var burst = ResolverBurstDiagnostics.Request(_dbLock))
+            lock (_dbLock)
+            {
+                burst?.Acquired();
+                wait.Stop();
+                using var hold = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockHold, reportWhenStopped: false);
+                MaybeRunMaintenanceLocked(_maintenanceClock());
+                if (_lookupSnapshots.TryGet(pid, utc, out cached))
+                {
+                    ObserveSnapshotResult(cached);
+                    return cached;
+                }
+                using var command = connection.CreateCommand();
+                command.CommandText = @"
+                    SELECT pid_hash, process_id, process_name, create_time, exit_time,
+                           parent_pid_hash, parent_process_id, image_path, command_line,
+                           exit_code, source, user_name, md5_hash, sha2_hash
+                    FROM process WHERE process_id = $pid
+                    ORDER BY create_time DESC LIMIT 17";
+                command.Parameters.Add(new DuckDBParameter("pid", pid));
+                var rows = new List<ProcessRecord>();
+                using (var sql = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverSqlResolveAtTime, reportWhenStopped: false))
+                using (var reader = command.ExecuteReader())
+                {
+                    while (reader.Read()) rows.Add(new ProcessRecord
+                    {
+                        PidHash = reader.GetString(0), ProcessId = reader.GetInt32(1),
+                        ProcessName = reader.IsDBNull(2) ? UnknownProcessName : reader.GetString(2),
+                        CreateTime = ReadUtcDateTime(reader, 3), ExitTime = ReadNullableUtcDateTime(reader, 4),
+                        ParentPidHash = reader.IsDBNull(5) ? "" : reader.GetString(5),
+                        ParentProcessId = reader.GetInt32(6), ProcessPath = reader.IsDBNull(7) ? null : reader.GetString(7),
+                        CommandLine = reader.IsDBNull(8) ? null : reader.GetString(8),
+                        ExitCode = reader.IsDBNull(9) ? 0 : reader.GetInt64(9),
+                        Source = Enum.Parse<ProcessRecord.ProcessSourceEnum>(reader.GetString(10)),
+                        UserName = reader.IsDBNull(11) ? "" : reader.GetString(11),
+                        MD5Hash = reader.IsDBNull(12) ? "" : reader.GetString(12),
+                        SHA2Hash = reader.IsDBNull(13) ? "" : reader.GetString(13)
+                    });
+                }
+                DateTime coveredFrom = DateTime.MinValue;
+                if (rows.Count > ProcessLookupSnapshotCache.LifetimesPerPid)
+                {
+                    rows.RemoveAt(rows.Count - 1);
+                    // At the truncated boundary equal births may be ambiguous.
+                    coveredFrom = rows[rows.Count - 1].CreateTime.AddTicks(1);
+                }
+                if (utc < coveredFrom) return ResolveProcessAtTime(pid, utc);
+                _lookupSnapshots.Set(pid, rows.ToArray(), coveredFrom);
+                foreach (var row in rows)
+                    if (row.CreateTime <= utc && (!row.ExitTime.HasValue || row.ExitTime.Value >= utc))
+                    {
+                        if (row.ExitTime.HasValue)
+                        {
+                            using var closedHit = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverClosedSqlHit, reportWhenStopped: false);
+                        }
+                        return row;
+                    }
+                return null;
+            }
+        }
+
+        internal void TakeLookupSnapshotCounters(out long hits, out long misses, out long evictions, out int entries)
+            => _lookupSnapshots.TakeCounters(out hits, out misses, out evictions, out entries);
+
+        private static void ObserveSnapshotResult(ProcessRecord record)
+        {
+            if (record == null)
+            {
+                using var miss = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverSnapshotQualifiedMiss, reportWhenStopped: false);
+            }
+            else if (record.ExitTime.HasValue)
+            {
+                using var hit = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverClosedSnapshotHit, reportWhenStopped: false);
+            }
         }
 
         // Experimental exit-only evidence uses the existing bounded, lifetime-keyed
@@ -625,18 +720,26 @@ namespace gov.llnl.wintap.core.infrastructure
             }
 
             using var operationTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverRegisterProcess);
+            using var registrationKind = DuckDbOperationMetrics.Start(
+                message.ActivityType == WintapMessage.ActivityTypeEnum.Stop ? DuckDbOperation.ResolverRegisterStop :
+                message.ActivityType == WintapMessage.ActivityTypeEnum.Refresh ? DuckDbOperation.ResolverRegisterRefresh :
+                IsCloneBirth(message) ? DuckDbOperation.ResolverRegisterFork : DuckDbOperation.ResolverRegisterExec);
             var proc = message.Process;
 
             // Convert EventTime (FileTime format) to DateTime
             var createTime = DateTime.FromFileTimeUtc(message.EventTime).ToUniversalTime();
 
             var lockWaitTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockWait, reportWhenStopped: false);
+            using (var burst = ResolverBurstDiagnostics.Request(_dbLock,
+                "RegisterProcess." + message.ActivityType + (IsCloneBirth(message) ? ".fork" : ""), message.PID))
             lock (_dbLock)
             {
+                burst?.Acquired();
                 lockWaitTiming.Stop();
                 using var lockHoldTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockHold, reportWhenStopped: false);
                 MaybeRunMaintenanceLocked(_maintenanceClock());
                 string rawPidHash = message.PidHash ?? string.Empty;
+                _lookupSnapshots.Remove(message.PID);
                 string pidHash = EscapeSql(rawPidHash);
 
                 // Stop events should update exit_time/exit_code without clobbering create_time.
@@ -660,8 +763,8 @@ namespace gov.llnl.wintap.core.infrastructure
                         UPDATE process
                         SET exit_time = $exit_time,
                             exit_code = {exitCode},
-                            parent_pid_hash = {(string.IsNullOrEmpty(proc.ParentPidHash) ? "parent_pid_hash" : $"'{EscapeSql(proc.ParentPidHash)}'")},
-                            parent_process_id = {proc.ParentPID}
+                             parent_pid_hash = {ParentHashUpdate(proc.ParentPidHash)},
+                             parent_process_id = CASE WHEN {proc.ParentPID} > 0 THEN {proc.ParentPID} ELSE parent_process_id END
                         WHERE pid_hash = '{pidHash}'";
 
                     using var updateCmd = connection.CreateCommand();
@@ -671,6 +774,7 @@ namespace gov.llnl.wintap.core.infrastructure
                     {
                         using var sqlTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverSqlRegisterProcess, reportWhenStopped: false);
                         var rows = updateCmd.ExecuteNonQuery();
+                        AttributionTrace.Record(message, rows == 0 ? "stop-mutation-no-row" : "stop-mutation-completed");
                         if (rows == 0)
                         {
                             AddPendingExit(message.PID, exitTime, exitCode, proc.ParentPidHash, proc.ParentPID, proc.Name, rawPidHash);
@@ -687,6 +791,7 @@ namespace gov.llnl.wintap.core.infrastructure
                     }
                     catch (Exception ex)
                     {
+                        AttributionTrace.Record(message, "stop-mutation-failed");
                         operationTiming.MarkFailed();
                         LogRegistrationOrClear(
                             $"DuckDB updating exit for PID {message.PID} {proc.Name}: {ex.Message}",
@@ -703,6 +808,7 @@ namespace gov.llnl.wintap.core.infrastructure
                         AttributionTrace.Record(message, "birth-upsert-skipped");
                         return;
                     }
+                    AttributionTrace.Record(message, "birth-mutation-completed");
                     SetActiveProcessCacheEntry(message.PID, rawPidHash, proc.Name, createTime);
                     ApplyPendingExit(message.PID, rawPidHash, createTime);
                     // A real birth supersedes partial exit evidence for this identity only.
@@ -717,6 +823,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 }
                 catch (Exception ex)
                 {
+                    AttributionTrace.Record(message, "birth-registration-failed");
                     operationTiming.MarkFailed();
                     LogRegistrationOrClear(
                         $"DuckDB registering PID {message.PID} {proc.Name}: {ex.Message}",
@@ -764,8 +871,11 @@ namespace gov.llnl.wintap.core.infrastructure
                             $sha2_hash
                         )
                     ON CONFLICT(pid_hash) DO UPDATE SET
-                        parent_pid_hash = excluded.parent_pid_hash,
-                        parent_process_id = excluded.parent_process_id,
+                         parent_pid_hash = CASE WHEN excluded.parent_pid_hash IS NULL
+                             OR excluded.parent_pid_hash = '' OR excluded.parent_pid_hash = $unknown_parent_hash
+                             THEN process.parent_pid_hash ELSE excluded.parent_pid_hash END,
+                         parent_process_id = CASE WHEN excluded.parent_process_id > 0
+                             THEN excluded.parent_process_id ELSE process.parent_process_id END,
                         process_id = excluded.process_id,
                         process_name = excluded.process_name,
                         image_path = excluded.image_path,
@@ -780,6 +890,7 @@ namespace gov.llnl.wintap.core.infrastructure
 
             command.Parameters.Add(new DuckDBParameter("pid_hash", message.PidHash ?? string.Empty));
             command.Parameters.Add(new DuckDBParameter("parent_pid_hash", string.IsNullOrEmpty(proc.ParentPidHash) ? DBNull.Value : proc.ParentPidHash));
+            command.Parameters.Add(new DuckDBParameter("unknown_parent_hash", new ProcessHash().GenPidHash(-1, 0)));
             command.Parameters.Add(new DuckDBParameter("process_id", message.PID));
             command.Parameters.Add(new DuckDBParameter("parent_process_id", proc.ParentPID));
             command.Parameters.Add(new DuckDBParameter("process_name", proc.Name ?? string.Empty));
@@ -1075,7 +1186,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 UPDATE process
                 SET exit_time = COALESCE(exit_time, $exit_time),
                     exit_code = COALESCE(exit_code, {pending.ExitCode}),
-                    parent_pid_hash = {(string.IsNullOrEmpty(pending.ParentPidHash) ? "parent_pid_hash" : $"'{EscapeSql(pending.ParentPidHash)}'")},
+                     parent_pid_hash = {ParentHashUpdate(pending.ParentPidHash)},
                     parent_process_id = CASE WHEN {pending.ParentPid} > 0 THEN {pending.ParentPid} ELSE parent_process_id END
                 WHERE pid_hash = '{escapedPidHash}'";
 
@@ -1095,6 +1206,10 @@ namespace gov.llnl.wintap.core.infrastructure
                 $"Applied pending Stop for PID {pid} to PidHash {escapedPidHash}",
                 LogLevel.Debug);
         }
+
+        private string ParentHashUpdate(string incoming)
+            => ProcessParentAttribution.IsKnown(incoming, processHash.GenPidHash(-1, 0))
+                ? $"'{EscapeSql(incoming)}'" : "parent_pid_hash";
 
         private void PrunePendingExits(DateTime olderThan)
         {
@@ -1220,17 +1335,21 @@ namespace gov.llnl.wintap.core.infrastructure
         public string GetPidHash(int pid, DateTime createTime)
         {
             if (TryResolveExitIdentityEvidence(pid, createTime, out var exitEvidence)) return exitEvidence.PidHash;
+            if (_lookupSnapshots.TryGet(pid, createTime.ToUniversalTime(), out var snapshot) && snapshot != null)
+                return snapshot.PidHash;
             using var operationTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverGetPidHash);
             try
             {
                 var lockWaitTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockWait, reportWhenStopped: false);
+                using (var burst = ResolverBurstDiagnostics.Request(_dbLock))
                 lock (_dbLock)
                 {
+                    burst?.Acquired();
                     lockWaitTiming.Stop();
                     using var lockHoldTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverDbLockHold, reportWhenStopped: false);
                     MaybeRunMaintenanceLocked(_maintenanceClock());
 
-                    var result = ResolveStoredPidHashAtTime(connection, pid, createTime);
+                    var result = ResolveSnapshotAtTime(pid, createTime)?.PidHash;
 
                     if (result == null)
                     {
@@ -1242,8 +1361,12 @@ namespace gov.llnl.wintap.core.infrastructure
 
                         // If the process wasn't registered (ordering/rundown gaps), attempt a best-effort
                         // stable PidHash based on the current live process start time.
+                        using var procfsTiming = DuckDbOperationMetrics.Start(DuckDbOperation.ResolverProcfsFallback);
                         var startFileTimeUtc = TryGetLiveProcessStartFileTimeUtc(pid);
-                        if (startFileTimeUtc != null)
+                        // A reused PID's current birth cannot own an earlier observation.
+                        // Compare in the collector's UTC FILETIME representation; do not
+                        // round the event forward or add a lifetime-extending tolerance.
+                        if (startFileTimeUtc != null && startFileTimeUtc.Value <= createTime.ToUniversalTime().ToFileTimeUtc())
                         {
                             return processHash.GenPidHash(pid, startFileTimeUtc.Value);
                         }
@@ -1493,6 +1616,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 _activeProcesses.Clear();
                 _nextMaintenanceUtc = DateTime.MinValue;
                 _historicalIdentityCache.Clear();
+                _lookupSnapshots.Clear();
 
                 LogRegistrationOrClear($"Cleared {recordCount} process records from event store", LogLevel.Info);
             }
@@ -1514,6 +1638,7 @@ namespace gov.llnl.wintap.core.infrastructure
             }
 
             var maintenanceTimer = Stopwatch.StartNew();
+            _lookupSnapshots.Clear();
             try
             {
                 if (_reconcileStaleOpenEnabled)

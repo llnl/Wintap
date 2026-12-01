@@ -14,4 +14,11 @@
     </PackageReference>
     <ProjectReference Include="../../wintap/Lintap.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Run shared resolver/queue contracts against the actual Linux assembly. -->
+    <Compile Include="../Wintap.Tests/ProcessResolverTests.cs" Link="Shared/ProcessResolverTests.cs" />
+    <Compile Include="../Wintap.Tests/AttributionRetryQueueTests.cs" Link="Shared/AttributionRetryQueueTests.cs" />
+    <Compile Include="../Wintap.Tests/EtlStartupReadinessTests.cs" Link="Shared/EtlStartupReadinessTests.cs" />
+    <Compile Include="../Wintap.Tests/EtlShutdownBarrierTests.cs" Link="Shared/EtlShutdownBarrierTests.cs" />
+  </ItemGroup>
 </Project>

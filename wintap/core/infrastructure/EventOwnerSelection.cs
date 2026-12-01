@@ -6,6 +6,16 @@ namespace gov.llnl.wintap.core.infrastructure
     // Isolated from EventChannel initialization so tests exercise the production policy.
     internal static class EventOwnerSelection
     {
+        // Same fallback used by EventChannel, isolated from static channel/ETL initialization.
+        internal static string ApplyFallback(IProcessResolver resolver, WintapMessage message,
+            DateTime eventTimeUtc, Func<string> unknownPidHash)
+        {
+            string fallbackPidHash = resolver.GetPidHash(message.PID, eventTimeUtc);
+            message.PidHash = fallbackPidHash ?? unknownPidHash();
+            message.ProcessName = "Unknown";
+            return fallbackPidHash;
+        }
+
         private static bool IsRegistryTeardownWrite(WintapMessage message)
         {
             if (message.MessageType != WintapMessage.MessageTypeEnum.Registry ||
