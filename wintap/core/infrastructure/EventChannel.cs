@@ -94,6 +94,10 @@ namespace gov.llnl.wintap.core.infrastructure
         private static Configuration esperConfig;
         private static EPRuntime esperRuntime;
         private static readonly Lazy<AttributionRetryQueue> attributionRetries = new(CreateAttributionRetries);
+        private static readonly Lazy<AttributionRetryQueue> parentAttributionRetries = new(() =>
+            new AttributionRetryQueue((message, attempt) => SendCore(message, false, out _, attempt),
+                processParentsOnly: true,
+                onError: ex => WintapLogger.Log.Append("Parent attribution retry failed: " + ex, LogLevel.Error)));
 
         private static AttributionRetryQueue CreateAttributionRetries()
         {
@@ -123,8 +127,12 @@ namespace gov.llnl.wintap.core.infrastructure
         {
             // Materialize and stop even if a concurrent first miss is creating the queue.
             attributionRetries.Value.Shutdown();
+            parentAttributionRetries.Value.Shutdown();
+            foreach (var d in parentAttributionRetries.Value.SnapshotDiagnostics())
+                WintapLogger.Log.Append($"Parent attribution retry cumulative: scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater},residence_n={d.ResidenceSamples},residence_mean_ms={d.ResidenceMeanMs:F1},residence_p50_ms={d.ResidenceP50Ms},residence_p95_ms={d.ResidenceP95Ms},residence_p99_ms={d.ResidenceP99Ms},residence_max_ms={d.ResidenceMaxMs:F1}", LogLevel.Info);
             foreach (var d in attributionRetries.Value.SnapshotDiagnostics())
-                WintapLogger.Log.Append($"Attribution retry cumulative: stream={d.Stream},scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},stopped_refused={d.StoppedRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater}", LogLevel.Info);
+                WintapLogger.Log.Append($"Attribution retry cumulative: stream={d.Stream},scheduled={d.Scheduled},capacity_refused={d.CapacityRefused},stopped_refused={d.StoppedRefused},exhausted={d.Exhausted},invoked={d.Invoked},callback_errors={d.CallbackErrors},shutdown_invoked={d.ShutdownInvoked},pending={d.Pending},high_water={d.HighWater},residence_n={d.ResidenceSamples},residence_mean_ms={d.ResidenceMeanMs:F1},residence_p50_ms={d.ResidenceP50Ms},residence_p95_ms={d.ResidenceP95Ms},residence_p99_ms={d.ResidenceP99Ms},residence_max_ms={d.ResidenceMaxMs:F1}", LogLevel.Info);
+            LinuxSensorDiagnostics.ReportFinal();
         }
 
         private static readonly object compileDeployLock = new object();
@@ -327,6 +335,7 @@ namespace gov.llnl.wintap.core.infrastructure
                 bool requiresOwnerLookup = requiresVerifiedLifetime ||
                     streamedEvent.MessageType == WintapMessage.MessageTypeEnum.PowerShell;
                 bool ownerVerified = false;
+                bool parentUnresolved = false;
                 long processResolveStarted = measure ? Stopwatch.GetTimestamp() : 0;
                 DateTime eventTimeUtc = DateTime.FromFileTimeUtc(streamedEvent.EventTime);
 
@@ -375,9 +384,8 @@ namespace gov.llnl.wintap.core.infrastructure
                         {
                             // Never substitute event time for process-start time. An unresolved
                             // owner gets the explicit unknown identity, not a fabricated instance.
-                            var fallbackPidHash = _processResolver.GetPidHash(streamedEvent.PID, eventTimeUtc);
-                            streamedEvent.PidHash = fallbackPidHash ?? UnknownPidHash.Value;
-                            streamedEvent.ProcessName = "Unknown";
+                            var fallbackPidHash = EventOwnerSelection.ApplyFallback(
+                                _processResolver, streamedEvent, eventTimeUtc, static () => UnknownPidHash.Value);
                             AttributionTrace.Record(streamedEvent, "owner-fallback", attributionRetryAttempt);
 
                             // Log only once per PID to avoid log floods.
@@ -390,80 +398,16 @@ namespace gov.llnl.wintap.core.infrastructure
                     }
                     else if (!_skipParentProcessResolve)
                     {
-                        // For Process events: resolve the parent process
-                        WintapLogger.Log.Append($"Attempting to resolve parent process for {streamedEvent.PID}", LogLevel.Debug);
+                        // Parent misses may be an independent lifecycle-poller race.
                         try
                         {
-                            if (streamedEvent.Process != null && streamedEvent.Process.ParentPID > 0)
-                            {
-                                if (!string.IsNullOrWhiteSpace(streamedEvent.Process.ParentPidHash))
-                                {
-                                    WintapLogger.Log.Append($"Process {streamedEvent.PID} already has parent process context", LogLevel.Debug);
-                                }
-                                else if (streamedEvent.Process.ParentPID == streamedEvent.PID)
-                                {
-                                    WintapLogger.Log.Append(
-                                        $"Process {streamedEvent.PID} is self-parenting, using own PidHash as ParentPidHash",
-                                        LogLevel.Info);
-
-                                    streamedEvent.Process.ParentPidHash = streamedEvent.PidHash;
-                                    streamedEvent.Process.ParentProcessName = streamedEvent.ProcessName;
-                                }
-                                else
-                                {
-                                    // Normal parent resolution
-                                    WintapLogger.Log.Append($"Attempting to retrieve parent process from process resolver pid: {streamedEvent.PID}, parentPid: {streamedEvent.Process.ParentPID}", LogLevel.Debug);
-                                    ProcessRecord parentProcess = EventChannel.GetProcessHistory(
-                                        streamedEvent.Process.ParentPID,
-                                        eventTimeUtc);
-
-                                    if (parentProcess != null)
-                                    {
-                                        streamedEvent.Process.ParentPidHash = parentProcess.PidHash;
-                                        streamedEvent.Process.ParentProcessName = parentProcess.ProcessName;
-                                    }
-                                     else
-                                      {
-                                         if (_loggedMissingParentPid.TryAdd(streamedEvent.Process.ParentPID, 0))
-                                         {
-                                             // Best-effort: if the parent wasn't registered (ordering/rundown gaps),
-                                             // try to derive a stable ParentPidHash from /proc start time on Linux.
-                                             // This keeps parent lineage usable even when we missed the parent's
-                                             // process event.
-                                             string? fallbackParentPidHash = null;
-                                             try
-                                             {
-                                                 fallbackParentPidHash = _processResolver?.GetPidHash(
-                                                     streamedEvent.Process.ParentPID,
-                                                     eventTimeUtc);
-                                              }
-                                              catch { }
-
-                                              var level = string.IsNullOrEmpty(fallbackParentPidHash) ? LogLevel.Warn : LogLevel.Debug;
-                                              WintapLogger.Log.Append(
-                                                  $"Best-effort parent attribution unavailable (childPid={streamedEvent.PID}, parentPid={streamedEvent.Process.ParentPID}); parent may have exited before observation or be outside snapshot/boot coverage; using unknown-parent sentinel (logged once per parent PID)",
-                                                  level);
-
-                                             if (!string.IsNullOrEmpty(fallbackParentPidHash))
-                                             {
-                                                 streamedEvent.Process.ParentPidHash = fallbackParentPidHash;
-                                                 streamedEvent.Process.ParentProcessName = "Unknown";
-                                             }
-                                         }
-
-                                         // Stable sentinel for unknown parent attribution.
-                                         if (string.IsNullOrWhiteSpace(streamedEvent.Process.ParentPidHash))
-                                         {
-                                             streamedEvent.Process.ParentPidHash = UnknownPidHash.Value;
-                                             streamedEvent.Process.ParentProcessName = "Unknown";
-                                         }
-                                      }
-                                 }
-                             }
-                         }
+                            parentUnresolved = !ProcessParentAttribution.TryApply(
+                                streamedEvent, _processResolver, UnknownPidHash.Value);
+                        }
                         catch (Exception ex)
                         {
-                            WintapLogger.Log.Append($"Could not resolve parent process for pid {streamedEvent.PID}", LogLevel.Warn);
+                            parentUnresolved = streamedEvent.Process?.ParentPID > 0;
+                            WintapLogger.Log.Append($"Could not resolve parent process for pid {streamedEvent.PID}: {ex.Message}", LogLevel.Warn);
                         }
                     }
                 }
@@ -483,6 +427,31 @@ namespace gov.llnl.wintap.core.infrastructure
                     return;
                 }
 
+                if (streamedEvent.MessageType == WintapMessage.MessageTypeEnum.Process &&
+                    _processResolver != null && !_skipProcessRegister && !_directParquetEnabled && attributionRetryAttempt == 0)
+                {
+                    // Register immediately even while parent context is pending:
+                    // descendants and owner retries must not wait behind this event.
+                    AttributionTrace.Record(streamedEvent, "register-call");
+                    _processResolver.RegisterProcess(streamedEvent);
+                    AttributionTrace.Record(streamedEvent, "register-return");
+                }
+                if (parentUnresolved)
+                {
+                    if (OperatingSystem.IsLinux() && parentAttributionRetries.Value.TrySchedule(
+                        streamedEvent, attributionRetryAttempt)) return;
+                    streamedEvent.Process.ParentPidHash = UnknownPidHash.Value;
+                    streamedEvent.Process.ParentProcessName = "Unknown";
+                    if (_loggedMissingParentPid.TryAdd(streamedEvent.Process.ParentPID, 0))
+                        WintapLogger.Log.Append($"Best-effort parent attribution unavailable (childPid={streamedEvent.PID}, parentPid={streamedEvent.Process.ParentPID}); using unknown-parent sentinel after bounded attribution (logged once per parent PID)", LogLevel.Warn);
+                }
+                else if (attributionRetryAttempt > 0 &&
+                    streamedEvent.MessageType == WintapMessage.MessageTypeEnum.Process && !_skipProcessRegister)
+                {
+                    _processResolver.TryRepairParentLinkage(streamedEvent.PidHash,
+                        streamedEvent.Process.ParentPID, streamedEvent.Process.ParentPidHash);
+                }
+
                 if (_directParquetEnabled)
                 {
                     long directHealthStarted = measure ? Stopwatch.GetTimestamp() : 0;
@@ -496,16 +465,6 @@ namespace gov.llnl.wintap.core.infrastructure
                     return;
                 }
                 // Send to backing store
-                if (streamedEvent.MessageType == WintapMessage.MessageTypeEnum.Process)
-                {
-                    if (!_skipProcessRegister)
-                    {
-                        AttributionTrace.Record(streamedEvent, "register-call");
-                        _processResolver.RegisterProcess(streamedEvent);
-                        AttributionTrace.Record(streamedEvent, "register-return");
-                    }
-                }
-
                 if (measure)
                 {
                     timing.ProcessResolveTicks = Stopwatch.GetTimestamp() - processResolveStarted;
@@ -559,6 +518,15 @@ namespace gov.llnl.wintap.core.infrastructure
         {
             hits = Interlocked.Exchange(ref _fileProcessCacheHits, 0);
             misses = Interlocked.Exchange(ref _fileProcessCacheMisses, 0);
+        }
+
+        internal static void ReportLookupSnapshotCounters()
+        {
+            if (_processResolver is ProcessResolver resolver)
+            {
+                resolver.TakeLookupSnapshotCounters(out var hits, out var misses, out var evictions, out var entries);
+                WintapLogger.Log.Append($"Process identity snapshots: hits={hits},misses={misses},evictions={evictions},entries={entries},capacity=2048,lifetimes_per_pid=16,ttl_ms=100", LogLevel.Info);
+            }
         }
 
         internal static void TakeHistoricalProcessCacheCounters(out long hits, out long misses, out long evictions, out int entries)

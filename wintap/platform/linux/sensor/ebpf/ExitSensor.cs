@@ -28,7 +28,7 @@ namespace gov.llnl.wintap.platform.linux.collect
             _pidHashGenerator = new ProcessHash();
         }
 
-        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => HandleEvent;
+        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => InstrumentCallback(HandleEvent);
 
         internal static string GetExitCodeCaptureStatus(string loadedTier) =>
             string.Equals(loadedTier, "core", StringComparison.Ordinal)
@@ -64,6 +64,7 @@ namespace gov.llnl.wintap.platform.linux.collect
                 var evt = Marshal.PtrToStructure<ExitEvent>(data); // legacy 48-byte prefix
 
                 DateTime exitUtc = KernelTimestampConverter.ToUtcDateTime(evt.TimestampNs, monotonicOffset);
+                LinuxSensorDiagnostics.KernelEventReachedCallback(SensorName, evt.TimestampNs, monotonicOffset);
 
                 // Prefer resolver data so Stop events match the original Start PidHash.
                 var resolved = EventChannel.GetProcessHistory((int)evt.Pid, exitUtc);

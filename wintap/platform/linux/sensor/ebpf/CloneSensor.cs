@@ -29,7 +29,7 @@ namespace gov.llnl.wintap.platform.linux.collect
             _pidHashGenerator = new ProcessHash();
         }
 
-        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => HandleEvent;
+        protected override LibBpf.RingBufferCallback GetRingBufferCallback() => InstrumentCallback(HandleEvent);
 
         protected override bool OnStarting()
         {
@@ -123,6 +123,7 @@ namespace gov.llnl.wintap.platform.linux.collect
             {
                 ulong kernelStartNs = LinuxLifecycleEvidence.ReadCloneStart(data, size.ToUInt64());
                 var evt = Marshal.PtrToStructure<CloneEvent>(data);
+                LinuxSensorDiagnostics.KernelEventReachedCallback(SensorName, evt.TimestampNs, monotonicOffset);
 
                 // sched_process_fork fires for thread creation too. Those task IDs are
                 // not process identities and should not pollute the pidhash cache.

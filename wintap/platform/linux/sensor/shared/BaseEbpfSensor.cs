@@ -266,7 +266,11 @@ namespace gov.llnl.wintap.platform.linux.collect
             {
                 try
                 {
+                    long pollStarted = LinuxSensorDiagnostics.PollStarted();
                     int pollRet = LibBpf.ring_buffer__poll(RingBuffer, 100);
+                    if (pollStarted != 0)
+                        LinuxSensorDiagnostics.PollCompleted(SensorName,
+                            System.Diagnostics.Stopwatch.GetTimestamp() - pollStarted, pollRet);
 
                     if (pollRet < 0 && pollRet != -4) // -4 is EINTR
                     {
@@ -367,6 +371,16 @@ namespace gov.llnl.wintap.platform.linux.collect
         /// Get ring buffer callback - subclass implements this
         /// </summary>
         protected abstract LibBpf.RingBufferCallback GetRingBufferCallback();
+
+        // Wrap callbacks at the native boundary so service-time includes all
+        // enrichment, resolver, channel and synchronous delivery work.
+        protected LibBpf.RingBufferCallback InstrumentCallback(LibBpf.RingBufferCallback callback) =>
+            (ctx, data, size) =>
+            {
+                long started = LinuxSensorDiagnostics.CallbackStarted(SensorName);
+                try { return callback(ctx, data, size); }
+                finally { LinuxSensorDiagnostics.CallbackFinished(SensorName, started); }
+            };
 
         /// <summary>
         /// Hook for subclass initialization (optional)
